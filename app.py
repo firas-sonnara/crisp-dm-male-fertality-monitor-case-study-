@@ -13,6 +13,7 @@ from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precisio
 from sklearn.model_selection import GroupShuffleSplit
 
 DEFAULT_CSV = os.path.join(os.path.dirname(__file__), "data", "testosterone_fertility_clean.csv")
+SIMPLE_CSV = os.path.join(os.path.dirname(__file__), "data", "testosterone_sample_simple.csv")
 
 FEATURES = [
     "testosterone_ng_dl",
@@ -65,17 +66,40 @@ st.markdown(
 
 
 def prepare_dataset(raw_df):
-    required = {"patient_id", "week", "testosterone_ng_dl", "fertility_risk_3w"}
-    if not required.issubset(raw_df.columns):
-        missing = sorted(required - set(raw_df.columns))
-        raise ValueError(f"Missing required CSV columns: {', '.join(missing)}")
+    df = raw_df.copy()
+    df.columns = [str(c).strip() for c in df.columns]
+
+    # Support both full schema and simple Excel-style schema (patient, age, date, moment, testosterone, risque)
+    df = df.rename(columns={
+        "patient": "patient_id",
+        "testosterone": "testosterone_ng_dl",
+        "risque": "fertility_risk_3w",
+    })
+
+    if "week" not in df.columns and "date" in df.columns:
+        parsed_dt = pd.to_datetime(df["date"], errors="coerce")
+        df["week"] = (parsed_dt - parsed_dt.groupby(df["patient_id"]).transform("min")).dt.days / 7.0
+
+    if not {"patient_id", "week", "testosterone_ng_dl"}.issubset(df.columns):
+        raise ValueError("CSV must contain patient/patient_id, week/date, and testosterone/testosterone_ng_dl.")
 
     nan_pct = float(raw_df.isna().sum().sum()) / max(1, raw_df.size) * 100
-    df = raw_df.dropna(subset=list(required)).copy()
+    df = df.dropna(subset=["patient_id", "week", "testosterone_ng_dl"]).copy()
 
     defaults = {"age": 33, "lh_iu_l": 4.8, "estradiol_pg_ml": 25.0, "sleep_hours": 7.2, "body_temp_c": 36.7, "stress_level": 4}
     for col, val in defaults.items():
-        df[col] = pd.to_numeric(df.get(col, val), errors="coerce").fillna(val)
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(val)
+        else:
+            df[col] = float(val)
+
+    # Enrich defaults from simple 'moment' column when detailed sensor columns aren't provided
+    if "moment" in df.columns and "body_temp_c" not in raw_df.columns:
+        m = df["moment"].astype(str).str.lower()
+        df.loc[m.str.contains("fievre"), ["body_temp_c", "stress_level", "sleep_hours"]] = [38.0, 8, 5.3]
+        df.loc[m.str.contains("chaleur"), ["body_temp_c", "stress_level", "sleep_hours"]] = [37.6, 7, 5.5]
+        df.loc[m.str.contains("traitement"), ["lh_iu_l", "estradiol_pg_ml", "stress_level"]] = [1.5, 45.0, 6]
+        df.loc[m.str.contains("sport"), "stress_level"] = 5
 
     valid = pd.Series(True, index=df.index)
     for col, (lo, hi) in BOUNDS.items():
@@ -99,6 +123,16 @@ def prepare_dataset(raw_df):
         np.where(df["testosterone_ng_dl"] > 900, df["testosterone_ng_dl"] - 900, 0.0),
     ).round(1)
 
+    if "fertility_risk_3w" not in df.columns:
+        df["fertility_risk_3w"] = (
+            (df["testosterone_ng_dl"] < 230)
+            | (df["testosterone_ng_dl"] > 900)
+            | ((df["testosterone_ng_dl"] < 430) & (df["delta_14d"] <= -45))
+            | ((df["testosterone_ng_dl"] < 350) & (df["stress_level"] >= 6))
+        ).astype(int)
+    else:
+        df["fertility_risk_3w"] = pd.to_numeric(df["fertility_risk_3w"], errors="coerce").fillna(0).astype(int)
+
     quality = max(0, round(100 - nan_pct * 4 - (dropped / max(1, len(raw_df))) * 40))
     return df, {"nan_pct": nan_pct, "dropped": dropped, "quality": quality}
 
@@ -110,7 +144,8 @@ def train_pipeline(df, test_ratio, threshold):
 
     t0 = time.perf_counter()
     gb = GradientBoostingClassifier(n_estimators=60, max_depth=2, learning_rate=0.12, random_state=42)
-    gb.fit(train_df[FEATURES], train_df["fertility_risk_3w"])
+    weights = np.where(train_df["fertility_risk_3w"] == 1, 1.6, 1.0)
+    gb.fit(train_df[FEATURES], train_df["fertility_risk_3w"], sample_weight=weights)
 
     normals = train_df[train_df["fertility_risk_3w"] == 0][FEATURES]
     iso = IsolationForest(contamination=0.12, random_state=42)
@@ -166,21 +201,25 @@ with tab1:
 
     with st.expander("See expected CSV format & download sample"):
         st.markdown(
-            "Required columns: `patient_id`, `week`, `testosterone_ng_dl`, `fertility_risk_3w` "
-            "(recommended: `age`, `lh_iu_l`, `estradiol_pg_ml`, `sleep_hours`, `body_temp_c`, `stress_level`, `event`)."
+            "**Simple format (6 columns):** `patient`, `age`, `date`, `moment`, `testosterone`, `risque`  \n"
+            "**Or full format:** `patient_id`, `week`, `testosterone_ng_dl`, `fertility_risk_3w` (+ hormones/lifestyle)."
         )
         sample_snippet = (
-            "patient_id,week,age,testosterone_ng_dl,lh_iu_l,estradiol_pg_ml,sleep_hours,body_temp_c,stress_level,event,fertility_risk_3w\n"
-            "PAT_001,0,24,656,3.65,26.4,7.1,36.53,4,none,0\n"
-            "PAT_001,2,24,686.4,3.83,30.2,7.2,36.53,4,none,0\n"
-            "PAT_002,8,25,426.3,6.68,22.4,5.1,38.17,9,fever,0\n"
-            "PAT_002,10,25,339.8,11.64,28.5,5.2,37.83,8,fever,1\n"
-            "PAT_002,16,25,193.8,10.56,12.2,5.2,36.72,9,none,1"
+            "patient,age,date,moment,testosterone,risque\n"
+            "P1,24,1/1/2026,matin_7h_10h,656.0,0\n"
+            "P1,24,1/15/2026,matin_7h_10h,686.4,0\n"
+            "P2,25,2/26/2026,matin_fievre,426.3,0\n"
+            "P2,25,3/12/2026,matin_fievre,339.8,1\n"
+            "P2,25,4/23/2026,matin_7h_10h,193.8,1"
         )
         st.code(sample_snippet, language="csv")
+        dl1, dl2 = st.columns(2)
+        if os.path.exists(SIMPLE_CSV):
+            with open(SIMPLE_CSV, "rb") as f:
+                dl1.download_button("Download Simple Sample CSV (6 cols)", f, file_name="testosterone_sample_simple.csv", mime="text/csv")
         if os.path.exists(DEFAULT_CSV):
             with open(DEFAULT_CSV, "rb") as f:
-                st.download_button("Download Sample CSV (200 rows)", f, file_name="testosterone_fertility_clean.csv", mime="text/csv")
+                dl2.download_button("Download Full Sample CSV (11 cols)", f, file_name="testosterone_fertility_clean.csv", mime="text/csv")
 
     if uploaded is not None or load_default:
         try:
