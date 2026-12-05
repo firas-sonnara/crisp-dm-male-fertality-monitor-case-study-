@@ -26,6 +26,20 @@ A simple Python data science web application based on the **CRISP-DM testosteron
 | `data/testosterone_fertility_clean.csv` | Clean 200-row dataset (20 patients × 10 biweekly visits, 0% NaNs) |
 | `requirements.txt` | Python dependencies (`streamlit`, `pandas`, `scikit-learn`, `matplotlib`) |
 
+## Example CSV Format
+
+Required columns: `patient_id`, `week`, `testosterone_ng_dl`, `fertility_risk_3w`.  
+Optional (recommended): `age`, `lh_iu_l`, `estradiol_pg_ml`, `sleep_hours`, `body_temp_c`, `stress_level`, `event`.
+
+```csv
+patient_id,week,age,testosterone_ng_dl,lh_iu_l,estradiol_pg_ml,sleep_hours,body_temp_c,stress_level,event,fertility_risk_3w
+PAT_001,0,24,656,3.65,26.4,7.1,36.53,4,none,0
+PAT_001,2,24,686.4,3.83,30.2,7.2,36.53,4,none,0
+PAT_002,8,25,426.3,6.68,22.4,5.1,38.17,9,fever,0
+PAT_002,10,25,339.8,11.64,28.5,5.2,37.83,8,fever,1
+PAT_002,16,25,193.8,10.56,12.2,5.2,36.72,9,none,1
+```
+
 ## Run Locally
 
 ```bash
